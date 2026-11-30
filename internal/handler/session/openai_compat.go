@@ -1208,7 +1208,7 @@ func (h *Handler) openAINonStreamQA(
 	h.startStopWatcher(logger.CloneContext(baseCtx), sessionID, assistantMessageID, eventBus)
 
 	// Setup stream handler: bridges EventBus events → StreamManager
-	h.setupStreamHandler(asyncCtx, sessionID, assistantMessageID, reqCtx.requestID,
+	streamHandler := h.setupStreamHandler(asyncCtx, sessionID, assistantMessageID, reqCtx.requestID,
 		reqCtx.session.TenantID, time.Now(), reqCtx.assistantMessage, eventBus)
 
 	// Collect the full answer content
@@ -1239,6 +1239,15 @@ func (h *Handler) openAINonStreamQA(
 					SessionID: sessionID,
 					Data:      event.AgentCompleteData{FinalAnswer: reqCtx.assistantMessage.Content},
 				})
+				// Publish the terminal "complete" event to StreamManager so the
+				// non-stream poll loop can exit and return the JSON response.
+				// Without this the answer is produced but the HTTP request hangs
+				// until the client times out.
+				if streamHandler != nil {
+					if pubErr := streamHandler.publishCompletion(asyncCtx); pubErr != nil {
+						logger.Errorf(asyncCtx, "[openai] failed to publish completion event: %v", pubErr)
+					}
+				}
 			}
 			return nil
 		})
@@ -1272,6 +1281,13 @@ func (h *Handler) openAINonStreamQA(
 					types.TenantIDContextKey, reqCtx.session.TenantID,
 				)
 				h.completeAssistantMessage(updateCtx, reqCtx.assistantMessage, reqCtx.query, reqCtx.userMessageID)
+				// Agent mode has no separate completion handler; publish the
+				// terminal event here so the non-stream poll loop terminates.
+				if streamHandler != nil {
+					if pubErr := streamHandler.publishCompletion(updateCtx); pubErr != nil {
+						logger.Errorf(asyncCtx, "[openai] failed to publish completion event (agent mode): %v", pubErr)
+					}
+				}
 			}
 		}()
 
