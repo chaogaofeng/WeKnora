@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -19,11 +20,18 @@ import (
 
 const (
 	embedSessionTokenPrefix = "ems_"
-	embedSessionRedisPrefix = "embed:session:"
+	embedSessionRedisPrefix = "embed:session:v2:"
 	embedSessionTTL         = 30 * time.Minute
 )
 
-var ErrEmbedSessionUnavailable = errors.New("embed session tokens unavailable")
+var (
+	// ErrEmbedSessionUnavailable is returned when Redis-backed embed session tokens cannot be issued or resolved.
+	ErrEmbedSessionUnavailable = errors.New("embed session tokens unavailable")
+	// ErrEmbedVisitorInvalid is returned when a host-supplied visitor_id fails validation.
+	ErrEmbedVisitorInvalid = errors.New("invalid embed visitor id")
+	// ErrEmbedOwnerInvalid is returned when a host-asserted owner fails validation.
+	ErrEmbedOwnerInvalid = errors.New("invalid embed owner id")
+)
 
 func generateEmbedSessionToken() (string, error) {
 	buf := make([]byte, embedTokenBytes)
@@ -33,20 +41,71 @@ func generateEmbedSessionToken() (string, error) {
 	return embedSessionTokenPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// embedSessionTokenPayload is the Redis value behind an ems_ session token.
-// It carries the channel id plus an optional host-asserted owner id so a chat
-// session can be attributed to a logged-in user of the embedding project
-// without trusting the browser.
-type embedSessionTokenPayload struct {
-	ChannelID string `json:"c"`
-	Owner     string `json:"o"`
+// Never store bearer tokens in Redis. Authenticate the exact record and its
+// lookup key so copying or editing a grant cannot grant another identity.
+type cachedEmbedGrant struct {
+	types.EmbedSessionGrant
+	ExpiresAt int64 `json:"expires_at"`
 }
 
-// IssueSessionToken mints a short-lived session token bound to channelID. When
-// owner is non-empty (a host-asserted external user id supplied by the host
-// backend that holds the publish token), it is embedded in the token so the
-// value is verified at session-creation time rather than self-reported.
-func (s *embedChannelService) IssueSessionToken(ctx context.Context, channelID, owner string) (string, int, error) {
+func embedGrantKey(token string) string {
+	digest := sha256.Sum256([]byte(token))
+	return embedSessionRedisPrefix + base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
+func embedGrantMAC(secret []byte, key, record string) []byte {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte("embed-grant:v2\x00" + key + "\x00" + record))
+	return mac.Sum(nil)
+}
+
+// The feature branch carries a host-asserted owner through the same short-lived
+// ems_ grant as upstream's host-bound visitor. A NUL-prefixed marker keeps the
+// two identities unambiguous: both ValidateEmbedVisitorID and
+// ValidateEmbedOwnerID reject control characters, so no valid visitor ID can
+// collide with an encoded owner.
+const embedOwnerGrantPrefix = "\x00embed-owner:"
+
+// EncodeEmbedOwnerGrantValue marks an owner for storage in the grant's
+// VisitorID field without widening the EmbedSessionGrant type.
+func EncodeEmbedOwnerGrantValue(owner string) string {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return ""
+	}
+	return embedOwnerGrantPrefix + owner
+}
+
+// IsEmbedOwnerGrantValue reports whether a grant identity carries the
+// host-asserted owner marker rather than a host-bound visitor ID.
+func IsEmbedOwnerGrantValue(value string) bool {
+	return strings.HasPrefix(strings.TrimSpace(value), embedOwnerGrantPrefix)
+}
+
+// EmbedOwnerFromGrant returns the host-asserted owner bound to a signed grant,
+// or "" for anonymous and host-bound-visitor grants.
+func EmbedOwnerFromGrant(grant *types.EmbedSessionGrant) string {
+	if grant == nil {
+		return ""
+	}
+	value := strings.TrimSpace(grant.VisitorID)
+	if !strings.HasPrefix(value, embedOwnerGrantPrefix) {
+		return ""
+	}
+	owner := strings.TrimSpace(strings.TrimPrefix(value, embedOwnerGrantPrefix))
+	if types.ValidateEmbedOwnerID(owner) != nil {
+		return ""
+	}
+	return owner
+}
+
+// IssueSessionToken mints a short-lived session token bound to channelID and,
+// when non-empty, to a host-authenticated visitor ID or an encoded
+// host-asserted owner. The grant is signed so neither identity can be edited by
+// the browser after exchange.
+func (s *embedChannelService) IssueSessionToken(
+	ctx context.Context, channelID, identity string,
+) (string, int, error) {
 	if s.redis == nil {
 		return "", 0, ErrEmbedSessionUnavailable
 	}
@@ -54,56 +113,85 @@ func (s *embedChannelService) IssueSessionToken(ctx context.Context, channelID, 
 	if channelID == "" {
 		return "", 0, ErrEmbedTokenInvalid
 	}
-	owner = strings.TrimSpace(owner)
-	if owner != "" {
+	identity = strings.TrimSpace(identity)
+	if IsEmbedOwnerGrantValue(identity) {
+		owner := strings.TrimSpace(strings.TrimPrefix(identity, embedOwnerGrantPrefix))
 		if err := types.ValidateEmbedOwnerID(owner); err != nil {
-			return "", 0, err
+			return "", 0, fmt.Errorf("%w: %v", ErrEmbedOwnerInvalid, err)
+		}
+	} else if identity != "" {
+		if err := types.ValidateEmbedVisitorID(identity); err != nil {
+			return "", 0, fmt.Errorf("%w: %v", ErrEmbedVisitorInvalid, err)
 		}
 	}
 	token, err := generateEmbedSessionToken()
 	if err != nil {
 		return "", 0, err
 	}
-	payload := embedSessionTokenPayload{ChannelID: channelID, Owner: owner}
-	val, err := json.Marshal(payload)
+	secret := utils.SystemHMACKey()
+	if len(secret) == 0 {
+		return "", 0, ErrEmbedSessionUnavailable
+	}
+	record, err := json.Marshal(cachedEmbedGrant{
+		EmbedSessionGrant: types.EmbedSessionGrant{ChannelID: channelID, VisitorID: identity},
+		ExpiresAt:         time.Now().Add(embedSessionTTL).Unix(),
+	})
 	if err != nil {
 		return "", 0, err
 	}
-	key := embedSessionRedisPrefix + token
-	if err := s.redis.Set(ctx, key, val, embedSessionTTL).Err(); err != nil {
+	key := embedGrantKey(token)
+	tag := base64.RawURLEncoding.EncodeToString(embedGrantMAC(secret, key, string(record)))
+	payload := tag + "." + string(record)
+	if err := s.redis.Set(ctx, key, payload, embedSessionTTL).Err(); err != nil {
 		return "", 0, err
 	}
 	return token, int(embedSessionTTL.Seconds()), nil
 }
 
-// ResolveSessionToken returns the channel ID and host-asserted owner stored for
-// a session token. Older tokens (before owner support) stored the bare channel
-// id; those resolve with an empty owner for backward compatibility.
-func (s *embedChannelService) ResolveSessionToken(ctx context.Context, token string) (string, string, error) {
+// ResolveSessionToken rejects unsigned legacy grants. On upgrade, clients
+// must exchange their credentials again. Redis TTL is only a cleanup mechanism.
+// A host-asserted owner remains encoded in the grant's VisitorID and is decoded
+// by EmbedOwnerFromGrant after the signature has been verified.
+func (s *embedChannelService) ResolveSessionToken(
+	ctx context.Context, token string,
+) (*types.EmbedSessionGrant, error) {
 	token = strings.TrimSpace(token)
 	if !strings.HasPrefix(token, embedSessionTokenPrefix) {
-		return "", "", ErrEmbedTokenInvalid
+		return nil, ErrEmbedTokenInvalid
 	}
 	if s.redis == nil {
-		return "", "", ErrEmbedSessionUnavailable
+		return nil, ErrEmbedSessionUnavailable
 	}
-	raw, err := s.redis.Get(ctx, embedSessionRedisPrefix+token).Result()
+	secret := utils.SystemHMACKey()
+	if len(secret) == 0 {
+		return nil, ErrEmbedSessionUnavailable
+	}
+	key := embedGrantKey(token)
+	raw, err := s.redis.Get(ctx, key).Result()
 	if err == redis.Nil {
-		return "", "", ErrEmbedTokenInvalid
+		return nil, ErrEmbedTokenInvalid
 	}
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	var payload embedSessionTokenPayload
-	if jsonErr := json.Unmarshal([]byte(raw), &payload); jsonErr != nil || payload.ChannelID == "" {
-		// Legacy token: the raw value is the channel id.
-		channelID := strings.TrimSpace(raw)
-		if channelID == "" {
-			return "", "", ErrEmbedTokenInvalid
-		}
-		return channelID, "", nil
+	tag, record, ok := strings.Cut(raw, ".")
+	if !ok {
+		return nil, ErrEmbedTokenInvalid
 	}
-	return payload.ChannelID, payload.Owner, nil
+	sig, err := base64.RawURLEncoding.DecodeString(tag)
+	if err != nil || !hmac.Equal(sig, embedGrantMAC(secret, key, record)) {
+		return nil, ErrEmbedTokenInvalid
+	}
+	var grant cachedEmbedGrant
+	if err := json.Unmarshal([]byte(record), &grant); err != nil ||
+		grant.ChannelID == "" || grant.ExpiresAt <= time.Now().Unix() {
+		return nil, ErrEmbedTokenInvalid
+	}
+	if IsEmbedOwnerGrantValue(grant.VisitorID) &&
+		EmbedOwnerFromGrant(&grant.EmbedSessionGrant) == "" {
+		return nil, ErrEmbedTokenInvalid
+	}
+	return &grant.EmbedSessionGrant, nil
 }
 
 // LookupEnabledChannel loads an embed channel and verifies it is enabled.
@@ -158,6 +246,47 @@ func VerifyEmbedSessionHandle(ch *types.EmbedChannel, sessionID, sig string) boo
 		return false
 	}
 	expected := SignEmbedSessionHandle(ch, sessionID)
+	if expected == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(sig)) == 1
+}
+
+// SignEmbedSessionHandleForVisitor binds a chat session handle to its embed
+// channel and, when non-empty, to a host-authenticated visitor ID. Passing an
+// empty visitorID delegates to SignEmbedSessionHandle (v2 anonymous format).
+func SignEmbedSessionHandleForVisitor(ch *types.EmbedChannel, sessionID, visitorID string) string {
+	visitorID = strings.TrimSpace(visitorID)
+	if visitorID == "" {
+		return SignEmbedSessionHandle(ch, sessionID)
+	}
+	if ch == nil || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	key := utils.SystemHMACKey()
+	if len(key) == 0 {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
+	// Control characters are rejected by ValidateEmbedVisitorID, so NUL bytes
+	// form an unambiguous separator across arbitrary visitor IDs.
+	mac.Write([]byte("embed-session:v3\x00" + ch.PublishToken + "\x00" +
+		ch.ID + "\x00" + visitorID + "\x00" + sessionID))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyEmbedSessionHandleForVisitor verifies a visitor-bound session handle
+// (or an anonymous v2 handle when visitorID is empty) in constant time.
+func VerifyEmbedSessionHandleForVisitor(ch *types.EmbedChannel, sessionID, visitorID, sig string) bool {
+	visitorID = strings.TrimSpace(visitorID)
+	if visitorID == "" {
+		return VerifyEmbedSessionHandle(ch, sessionID, sig)
+	}
+	sig = strings.TrimSpace(sig)
+	if sig == "" {
+		return false
+	}
+	expected := SignEmbedSessionHandleForVisitor(ch, sessionID, visitorID)
 	if expected == "" {
 		return false
 	}

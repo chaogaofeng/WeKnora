@@ -94,15 +94,25 @@ func EmbedAuth(
 		}
 
 		var ch *types.EmbedChannel
-		var err error
+		var boundVisitorID string
 		var owner string
+		var err error
 		if service.IsEmbedSessionToken(token) {
-			resolvedID, resolvedOwner, resolveErr := svc.ResolveSessionToken(c.Request.Context(), token)
-			owner = resolvedOwner
-			if resolveErr != nil || resolvedID != channelID {
+			grant, resolveErr := svc.ResolveSessionToken(c.Request.Context(), token)
+			if resolveErr != nil || grant == nil || grant.ChannelID != channelID {
 				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid embed channel or token"})
 				c.Abort()
 				return
+			}
+			if service.IsEmbedOwnerGrantValue(grant.VisitorID) {
+				owner = service.EmbedOwnerFromGrant(grant)
+				if owner == "" {
+					c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid embed channel or token"})
+					c.Abort()
+					return
+				}
+			} else {
+				boundVisitorID = strings.TrimSpace(grant.VisitorID)
 			}
 			ch, err = svc.LookupEnabledChannel(c.Request.Context(), channelID)
 		} else {
@@ -162,19 +172,26 @@ func EmbedAuth(
 			TenantID: ch.TenantID,
 			IsActive: true,
 		}
-		extra := map[types.ContextKey]any{types.EmbedChannelContextKey: ch}
-		// Carry the host-asserted owner (verified via the signed session token)
-		// into both context surfaces so CreateEmbedSession can attribute the
-		// chat session to a logged-in user of the embedding project.
+		principal := types.Principal{
+			Type: types.PrincipalEmbedChannel,
+			ID:   fmt.Sprintf("%d:%s", ch.TenantID, ch.ID),
+		}
+		extra := map[types.ContextKey]any{
+			types.EmbedChannelContextKey: ch,
+		}
 		if owner != "" {
+			// Carry the host-asserted owner (verified via the signed session
+			// token) into CreateEmbedSession so the chat session is attributed
+			// to a logged-in user of the embedding project.
 			extra[types.EmbedOwnerContextKey] = owner
+		} else if boundVisitorID != "" {
+			principal = types.EmbedUserPrincipal(ch.TenantID, ch.ID, boundVisitorID)
+			extra[types.EmbedBoundVisitorContextKey] = boundVisitorID
+			extra[types.EmbedVisitorContextKey] = boundVisitorID
 		}
 		applyAuthSession(c, authSession{
-			User: user,
-			Principal: types.Principal{
-				Type: types.PrincipalEmbedChannel,
-				ID:   fmt.Sprintf("%d:%s", ch.TenantID, ch.ID),
-			},
+			User:       user,
+			Principal:  principal,
 			TenantID:   ch.TenantID,
 			Tenant:     tenant,
 			Role:       types.TenantRoleViewer,

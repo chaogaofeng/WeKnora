@@ -3299,6 +3299,12 @@ func (s *installSessionService) SetSessionOwnerID(context.Context, uint64, strin
 	return nil
 }
 
+func (s *installSessionService) ListEmbedVisitorSessions(
+	context.Context, uint64, string, string, int,
+) ([]*types.EmbedVisitorSessionItem, error) {
+	return nil, nil
+}
+
 func (s *installSessionService) GetSessionsByTenant(context.Context) ([]*types.Session, error) {
 	return nil, nil
 }
@@ -3341,6 +3347,10 @@ func (s *installSessionService) ListSessions(context.Context, *types.SessionList
 
 func (s *installSessionService) CountSessionsBySource(context.Context, *types.SessionListQuery) (int64, error) {
 	return 0, nil
+}
+
+func (s *installSessionService) SessionStats(context.Context, *types.SessionListQuery) (*types.SessionStats, error) {
+	return nil, nil
 }
 
 func (s *installSessionService) SetSessionPinned(context.Context, string, bool) (int64, error) {

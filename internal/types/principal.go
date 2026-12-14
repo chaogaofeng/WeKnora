@@ -20,8 +20,9 @@ const (
 	// namespaced to the tenant+channel so a host-supplied owner can never
 	// collide with a real WeKnora account id or impersonate another
 	// tenant/channel's owner.
-	PrincipalEmbedOwner = "embed_owner"
-	PrincipalMCPEndpoint     = "mcp_endpoint"
+	PrincipalEmbedOwner  = "embed_owner"
+	PrincipalEmbedUser   = "embed_user"
+	PrincipalMCPEndpoint = "mcp_endpoint"
 )
 
 // EmbedVisitorHeader is sent by the embed widget to identify a browser visitor
@@ -119,6 +120,28 @@ func EmbedVisitorIDFromContext(ctx context.Context) string {
 	return ""
 }
 
+// WithEmbedBoundVisitorID attaches the server-verified visitor id bound to an
+// ems_ session token at /exchange.
+func WithEmbedBoundVisitorID(ctx context.Context, visitorID string) context.Context {
+	visitorID = strings.TrimSpace(visitorID)
+	if visitorID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, EmbedBoundVisitorContextKey, visitorID)
+}
+
+// EmbedBoundVisitorIDFromContext returns the server-verified visitor id bound
+// to the request's ems_ session token, or "" for anonymous/unbound requests.
+func EmbedBoundVisitorIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(EmbedBoundVisitorContextKey).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 // EmbedSessionPrincipal identifies a single embed visitor chat session.
 // MCPEndpointPrincipal identifies calls made through a workspace MCP
 // endpoint. Sessions and messages created by the ask tool are owned by it.
@@ -140,6 +163,17 @@ func EmbedSessionPrincipal(tenantID uint64, channelID, sessionID string) Princip
 func EmbedVisitorPrincipal(tenantID uint64, channelID, visitorID string) Principal {
 	return Principal{
 		Type: PrincipalEmbedVisitor,
+		ID:   fmt.Sprintf("%d:%s:%s", tenantID, strings.TrimSpace(channelID), strings.TrimSpace(visitorID)),
+	}
+}
+
+// EmbedUserPrincipal identifies one host-authenticated embed user bound to an
+// ems_ session token at /exchange. Keeping it distinct from PrincipalEmbedVisitor
+// ensures an anonymous browser sending a spoofed X-Embed-Visitor header can
+// never collide with a host-authenticated user's sessions or MCP OAuth tokens.
+func EmbedUserPrincipal(tenantID uint64, channelID, visitorID string) Principal {
+	return Principal{
+		Type: PrincipalEmbedUser,
 		ID:   fmt.Sprintf("%d:%s:%s", tenantID, strings.TrimSpace(channelID), strings.TrimSpace(visitorID)),
 	}
 }
@@ -236,7 +270,8 @@ func MCPOAuthPrincipalFromContext(ctx context.Context) Principal {
 func SessionOwnerIDFromContext(ctx context.Context) string {
 	if p, ok := PrincipalFromContext(ctx); ok {
 		switch p.Type {
-		case PrincipalAPIExternalUser, PrincipalEmbedSession, PrincipalMCPEndpoint, PrincipalEmbedOwner:
+		case PrincipalAPIExternalUser, PrincipalEmbedSession, PrincipalEmbedVisitor,
+			PrincipalEmbedUser, PrincipalEmbedOwner, PrincipalMCPEndpoint:
 			return p.StorageID()
 		case PrincipalAPITenant:
 			if scope, ok := TenantAPIKeyScopeFromContext(ctx); ok && scope.KeyID > 0 {
@@ -313,9 +348,10 @@ func AuthSourceForBoundOwnerID(ownerID string) string {
 	switch {
 	case strings.HasPrefix(ownerID, PrincipalMCPEndpoint+":"):
 		return AuthSourceMCPEndpoint
-	case strings.HasPrefix(ownerID, PrincipalEmbedSession+":"):
-		return AuthSourceEmbed
-	case strings.HasPrefix(ownerID, PrincipalEmbedOwner+":"):
+	case strings.HasPrefix(ownerID, PrincipalEmbedSession+":"),
+		strings.HasPrefix(ownerID, PrincipalEmbedVisitor+":"),
+		strings.HasPrefix(ownerID, PrincipalEmbedUser+":"),
+		strings.HasPrefix(ownerID, PrincipalEmbedOwner+":"):
 		return AuthSourceEmbed
 	default:
 		return AuthSourceInternal

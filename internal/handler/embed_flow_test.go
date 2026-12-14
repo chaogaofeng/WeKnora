@@ -77,8 +77,8 @@ func (f *flowEmbedSvc) IssuePreviewSession(context.Context, uint64, string) (str
 	return f.IssueSessionToken(context.Background(), "", "")
 }
 
-func (f *flowEmbedSvc) ResolveSessionToken(context.Context, string) (string, string, error) {
-	return "", "", nil
+func (f *flowEmbedSvc) ResolveSessionToken(context.Context, string) (*types.EmbedSessionGrant, error) {
+	return nil, nil
 }
 
 func (f *flowEmbedSvc) PublicConfig(context.Context, *types.EmbedChannel) types.EmbedChannelPublicConfig {
@@ -91,6 +91,14 @@ func (f *flowEmbedSvc) SuggestedQuestions(context.Context, *types.EmbedChannel, 
 
 func (f *flowEmbedSvc) EmbedChunk(context.Context, *types.EmbedChannel, string) (*types.Chunk, error) {
 	return nil, nil
+}
+
+func (f *flowEmbedSvc) EmbedFileScope(context.Context, *types.EmbedChannel) types.EmbedFileScope {
+	return types.EmbedFileScope{}
+}
+
+func (f *flowEmbedSvc) EmbedMCPServiceAllowed(context.Context, *types.EmbedChannel, string) (bool, error) {
+	return true, nil
 }
 
 func (f *flowEmbedSvc) EmbedDisplayTitle(context.Context, *types.EmbedChannel) string {

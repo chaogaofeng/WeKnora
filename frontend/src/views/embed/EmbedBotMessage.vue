@@ -63,7 +63,6 @@ import {
 } from '@/utils/chatMarkdownRenderer'
 import {
   createMermaidCodeRenderer,
-  ensureMermaidInitialized,
   enhanceMarkdownContainer,
 } from '@/utils/mermaidShared'
 import { useEmbedCitationPopover } from '@/composables/useEmbedCitationPopover'
@@ -85,8 +84,6 @@ const DeepThink = defineAsyncComponent(
   () => import('@/views/chat/components/deepThink.vue'),
 )
 
-ensureMermaidInitialized()
-
 const markdownRenderer = createChatMarkdownRenderer({
   codeRenderer: createMermaidCodeRenderer('mermaid-embed-botmsg'),
   imageRenderer: ({ href, title, text }) => createSafeImage(href, text || '', title || ''),
@@ -98,6 +95,8 @@ type EmbedSession = {
   isRagMode?: boolean
   isAgentMode?: boolean
   showThink?: boolean
+  thinking?: boolean
+  thinkContent?: string
   hideContent?: boolean
   is_completed?: boolean
   agentEventStream?: Array<Record<string, unknown>>
@@ -218,6 +217,14 @@ watch(renderedHTML, () => {
     if (props.session?.is_completed) {
       await renderMermaidDiagrams()
     }
+  })
+})
+
+watch(() => props.session?.is_completed, (completed) => {
+  if (!completed) return
+  nextTick(async () => {
+    await hydrateImages()
+    await renderMermaidDiagrams()
   })
 })
 
